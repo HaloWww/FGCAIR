@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any, Awaitable, Callable
 
 try:
@@ -20,7 +21,9 @@ except ImportError:  # pragma: no cover - Home Assistant should provide paho via
 from .const import API_BASE, API_HOST, APP_ID, INDOOR_MESH_PREFIX, SITE_HOST
 
 _LOGGER = logging.getLogger(__name__)
-_MQTT_CLIENT_ID_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_MQTT_CLIENT_ID_ALPHABET = (
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
 
 
 class FGCAirError(Exception):
@@ -42,15 +45,27 @@ class FGCAirSession:
 
 
 def _is_token_expired_error(text: str) -> bool:
-    lowered = text.lower()
-    return (
-        "token expired" in lowered
-        or "token invalid" in lowered
-        or '"error_code":9004' in text
-        or '"error_code":"9004"' in text
-        or '"error_code":9006' in text
-        or '"error_code":"9006"' in text
-    )
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = text
+    if isinstance(data, dict):
+        if str(data.get("error_code")) in {"9004", "9006"}:
+            return True
+        data = data.get("error_message") or data.get("message")
+    return isinstance(data, str) and data.strip().lower() in {
+        "token expired",
+        "token invalid",
+    }
+
+
+def _response_error(status: int, raw: str, *, login: bool) -> FGCAirError:
+    # Do not include the body, request URL, device ID or login details in errors.
+    if status == 401 or (status in (400, 403) and _is_token_expired_error(raw)):
+        return FGCAirAuthError("云端拒绝认证")
+    if login and status in (400, 403):
+        return FGCAirAuthError("登录请求被拒绝")
+    return FGCAirError(f"云端请求失败 (HTTP {status})")
 
 
 def _request_sync(
@@ -63,6 +78,7 @@ def _request_sync(
     app_id: str = APP_ID,
     timeout: int = 20,
 ) -> Any:
+    login = path == "/app/login"
     if query:
         path = f"{path}?{urllib.parse.urlencode(query)}"
     data = None
@@ -78,30 +94,51 @@ def _request_sync(
         headers["Host"] = host
     if token:
         headers["X-Gizwits-User-token"] = token
-    req = urllib.request.Request(f"{API_BASE}{path}", data=data, headers=headers, method=method)
-    _LOGGER.debug("FGCAir request %s %s body=%s", method, path, body)
+    req = urllib.request.Request(
+        f"{API_BASE}{path}", data=data, headers=headers, method=method
+    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            _LOGGER.debug("FGCAir response %s %s status=%s body=%s", method, path, resp.status, raw)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        _LOGGER.warning("FGCAir request failed %s %s status=%s body=%s", method, path, exc.code, detail)
-        if _is_token_expired_error(detail) or exc.code in (401, 403):
-            raise FGCAirAuthError(detail) from exc
-        raise FGCAirError(f"HTTP {exc.code} {method} {path}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise FGCAirError(f"HTTP 请求失败: {exc}") from exc
-    return json.loads(raw) if raw else None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            with exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+            raise _response_error(exc.code, detail, login=login) from None
+        payload = json.loads(raw) if raw else None
+    except (OSError, HTTPException) as exc:
+        raise FGCAirError(f"云端连接失败 ({type(exc).__name__})") from None
+    except (ValueError, RecursionError):
+        raise FGCAirError("云端返回的数据不是有效 JSON") from None
+    if isinstance(payload, dict) and payload.get("error_code") not in (
+        None,
+        "",
+        0,
+        "0",
+    ):
+        if login:
+            raise FGCAirAuthError("登录请求被拒绝")
+        if _is_token_expired_error(raw):
+            raise FGCAirAuthError("云端令牌失效")
+        raise FGCAirError("云端返回业务错误")
+    _LOGGER.debug("FGCAir %s response status=%s", method, status)
+    return payload
 
 
 class FGCAirClient:
     """FGCAir 私有云 HTTP 客户端。"""
 
-    def __init__(self, username: str, password: str, session: FGCAirSession | None = None) -> None:
+    def __init__(
+        self, username: str, password: str, session: FGCAirSession | None = None
+    ) -> None:
         self.username = username
         self.password = password
         self.session = session
+        self.on_session_refresh: Callable[[FGCAirSession], None] | None = None
+        self._login_task: asyncio.Task[FGCAirSession] | None = None
+        self._device_locks: dict[str, asyncio.Lock] = {}
+        self._sequence_owners: dict[str, asyncio.Task[Any] | None] = {}
         self._ws_subscribed_dids: set[str] = set()
         self._ws_message_callback: WsMessageCallback | None = None
         self._mqtt_task: asyncio.Task[None] | None = None
@@ -116,24 +153,37 @@ class FGCAirClient:
         return await asyncio.to_thread(_request_sync, *args, **kwargs)
 
     async def login(self) -> FGCAirSession:
+        if self._login_task is None or self._login_task.done():
+            self._login_task = asyncio.create_task(self._login(), name="fgcair_login")
+        # Cancelling one request must not cancel the login other commands rely on.
+        return await asyncio.shield(self._login_task)
+
+    async def _login(self) -> FGCAirSession:
         payloads = [
             {"username": self.username, "password": self.password, "lang": "zh-cn"},
             {"phone": self.username, "password": self.password, "lang": "zh-cn"},
         ]
-        last_error: Exception | None = None
         for payload in payloads:
             try:
                 data = await self._request("POST", "/app/login", body=payload)
-                uid = data.get("uid") or data.get("user_id")
-                token = data.get("token")
-                if uid and token:
-                    self.session = FGCAirSession(str(uid), str(token), data.get("expire_at"))
-                    return self.session
-            except FGCAirError as exc:
-                last_error = exc
-        raise FGCAirAuthError(f"登录失败: {last_error}")
+            except FGCAirAuthError:
+                # Some accounts must use 'phone'. Do not retry a network failure.
+                continue
+            if not isinstance(data, dict):
+                raise FGCAirError("登录返回的数据格式不正确")
+            uid = data.get("uid") or data.get("user_id")
+            token = data.get("token")
+            if not uid or not token:
+                raise FGCAirError("登录响应缺少用户或令牌字段")
+            self.session = FGCAirSession(str(uid), str(token), data.get("expire_at"))
+            if self.on_session_refresh is not None:
+                self.on_session_refresh(self.session)
+            return self.session
+        raise FGCAirAuthError("登录失败，请检查账号或密码")
 
     async def ensure_session(self, force: bool = False) -> FGCAirSession:
+        if self._login_task is not None and not self._login_task.done():
+            return await asyncio.shield(self._login_task)
         if force or not self.session or not self.session.token:
             return await self.login()
         return self.session
@@ -149,7 +199,9 @@ class FGCAirClient:
             token=self.session.token,
             query={"show_disabled": 0, "limit": 200, "skip": 0},
         )
-        return list(data.get("devices", []))
+        if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
+            raise FGCAirError("设备列表返回的数据格式不正确")
+        return [device for device in data["devices"] if isinstance(device, dict)]
 
     def set_ws_message_callback(self, callback: WsMessageCallback) -> None:
         self._ws_message_callback = callback
@@ -178,7 +230,9 @@ class FGCAirClient:
             return
         self._mqtt_loop = asyncio.get_running_loop()
         self._mqtt_stop.clear()
-        self._mqtt_task = asyncio.create_task(self._mqtt_loop_task(), name="fgcair_mqtt_listener")
+        self._mqtt_task = asyncio.create_task(
+            self._mqtt_loop_task(), name="fgcair_mqtt_listener"
+        )
 
     async def stop_mqtt_listener(self) -> None:
         self._mqtt_stop.set()
@@ -199,33 +253,55 @@ class FGCAirClient:
             _LOGGER.warning("FGCAir MQTT disabled because paho-mqtt is not installed")
             return
         backoff = 1
+        rejected: FGCAirSession | None = None
         while not self._mqtt_stop.is_set():
+            session = self.session
             try:
-                await self.ensure_session()
-                if not self.session:
-                    raise FGCAirAuthError("尚未登录")
-                bindings = self._mqtt_cached_devices or await self.list_bindings(refresh=False)
+                # Refresh inside the retry boundary. A temporary login failure must
+                # not kill the listener. A parallel control may already have refreshed.
+                session = await self.ensure_session(
+                    force=rejected is not None and rejected is session
+                )
+                rejected = None
+                bindings = self._mqtt_cached_devices or await self.list_bindings(
+                    refresh=False
+                )
                 selected = self._ws_subscribed_dids
-                devices = [device for device in bindings if str(device.get("did")) in selected]
+                devices = [
+                    device for device in bindings if str(device.get("did")) in selected
+                ]
                 if not devices:
-                    devices = [device for device in bindings if indoor_index(device) is not None]
+                    devices = [
+                        device
+                        for device in bindings
+                        if indoor_index(device) is not None
+                    ]
                 gateway = _gateway_device_for(devices, bindings)
                 if not gateway:
                     raise FGCAirError("找不到 MQTT 网关设备")
                 self._mqtt_devices = devices
                 await self._mqtt_session(gateway, devices)
                 backoff = 1
+                continue
             except asyncio.CancelledError:
                 raise
             except FGCAirAuthError:
-                await self.ensure_session(force=True)
-                await asyncio.sleep(1)
+                rejected = session
+                _LOGGER.warning(
+                    "FGCAir MQTT authentication failed, retrying in %ss", backoff
+                )
             except Exception as exc:
-                _LOGGER.warning("FGCAir MQTT loop error: %s", exc)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
+                _LOGGER.warning(
+                    "FGCAir MQTT error (%s), retrying in %ss",
+                    type(exc).__name__,
+                    backoff,
+                )
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
 
-    async def _mqtt_session(self, gateway: dict[str, Any], devices: list[dict[str, Any]]) -> None:
+    async def _mqtt_session(
+        self, gateway: dict[str, Any], devices: list[dict[str, Any]]
+    ) -> None:
         assert self.session
         host = str(gateway.get("host") or "m2m.fgcawx.com")
         port = int(gateway.get("port_s") or 8883)
@@ -239,8 +315,10 @@ class FGCAirClient:
             self._handle_mqtt_message,
         )
         self._mqtt_client = client
-        _LOGGER.info("FGCAir MQTT connect host=%s port=%s client_id=%s gateway=%s", host, port, client_id, gateway_did)
-        disconnected = await asyncio.to_thread(_mqtt_connect, client, host, port, gateway_did, client_id)
+        _LOGGER.debug("FGCAir MQTT connecting")
+        disconnected = await asyncio.to_thread(
+            _mqtt_connect, client, host, port, gateway_did, client_id
+        )
         try:
             while not self._mqtt_stop.is_set():
                 if disconnected.is_set() or not client.is_connected():
@@ -248,7 +326,9 @@ class FGCAirClient:
                 for device in devices:
                     payload = _mqtt_query_payload(device)
                     if payload:
-                        result = client.publish(f"app2dev/{gateway_did}/{client_id}", payload, qos=0)
+                        result = client.publish(
+                            f"app2dev/{gateway_did}/{client_id}", payload, qos=0
+                        )
                         if result.rc != mqtt.MQTT_ERR_SUCCESS:
                             raise FGCAirError(f"MQTT 发布失败 rc={result.rc}")
                         await asyncio.sleep(0.35)
@@ -292,43 +372,67 @@ class FGCAirClient:
             return None
 
     async def control(self, did: str, attrs: dict[str, Any]) -> Any:
-        await self.ensure_session()
-        if not self.session:
-            raise FGCAirAuthError("尚未登录")
-        try:
-            result = await self._request("POST", f"/app/control/{did}", token=self.session.token, body={"attrs": attrs})
-            _LOGGER.info("FGCAir control accepted did=%s attrs=%s result=%s", did, attrs, result)
-            return result
-        except FGCAirAuthError:
-            await self.ensure_session(force=True)
-            result = await self._request("POST", f"/app/control/{did}", token=self.session.token, body={"attrs": attrs})
-            _LOGGER.info("FGCAir control accepted after token refresh did=%s attrs=%s result=%s", did, attrs, result)
-            return result
+        if (
+            did in self._sequence_owners
+            and self._sequence_owners[did] is asyncio.current_task()
+        ):
+            return await self._send_control(did, attrs)
+        async with self._device_locks.setdefault(did, asyncio.Lock()):
+            return await self._send_control(did, attrs)
 
-    async def control_sequence(self, did: str, attrs: dict[str, Any], delay: float = 0.35) -> list[Any]:
+    async def _send_control(self, did: str, attrs: dict[str, Any]) -> Any:
+        session = await self.ensure_session()
+        path = f"/app/control/{did}"
+        try:
+            return await self._request(
+                "POST", path, token=session.token, body={"attrs": attrs}
+            )
+        except FGCAirAuthError:
+            # Retry only a rejected token, once. A timeout may mean a write succeeded.
+            session = await self.ensure_session(force=self.session is session)
+            return await self._request(
+                "POST", path, token=session.token, body={"attrs": attrs}
+            )
+
+    async def control_sequence(
+        self, did: str, attrs: dict[str, Any], delay: float = 0.35
+    ) -> list[Any]:
         results = []
-        for key, value in attrs.items():
-            results.append(await self.control(did, {key: value}))
-            await asyncio.sleep(delay)
+        async with self._device_locks.setdefault(did, asyncio.Lock()):
+            self._sequence_owners[did] = asyncio.current_task()
+            try:
+                for key, value in attrs.items():
+                    results.append(await self.control(did, {key: value}))
+                    await asyncio.sleep(delay)
+            finally:
+                self._sequence_owners.pop(did, None)
         return results
 
     async def latest(self, did: str) -> dict[str, Any]:
         await self.ensure_session()
         if not self.session:
             raise FGCAirAuthError("尚未登录")
-        return await self._request("GET", f"/app/devdata/{did}/latest", token=self.session.token)
+        return await self._request(
+            "GET", f"/app/devdata/{did}/latest", token=self.session.token
+        )
 
 
 def _log_mqtt_callback_error(future: Any) -> None:
     try:
         future.result()
-    except Exception as exc:  # pragma: no cover - defensive logging for background MQTT callbacks.
-        _LOGGER.warning("FGCAir MQTT state callback failed: %s", exc)
+    except (
+        Exception
+    ) as exc:  # pragma: no cover - defensive logging for background MQTT callbacks.
+        _LOGGER.warning("FGCAir MQTT state callback failed (%s)", type(exc).__name__)
 
 
 def _mqtt_client_id(uid: str) -> str:
     cleaned = "".join(ch for ch in uid if ch in _MQTT_CLIENT_ID_ALPHABET)
-    if cleaned and all(ch in "0123456789abcdefABCDEF" for ch in cleaned) and len(cleaned) >= 16:
+    if (
+        cleaned
+        and all(ch in "0123456789abcdefABCDEF" for ch in cleaned)
+        and len(cleaned) >= 16
+    ):
         value = int(cleaned, 16)
         suffix = ""
         while value:
@@ -338,7 +442,9 @@ def _mqtt_client_id(uid: str) -> str:
     return f"usr{cleaned[-20:].rjust(20, '0')}"
 
 
-def _build_mqtt_client(client_id: str, uid: str, token: str, on_message: Callable[[Any, Any, Any], None]) -> Any:
+def _build_mqtt_client(
+    client_id: str, uid: str, token: str, on_message: Callable[[Any, Any, Any], None]
+) -> Any:
     if mqtt is None:
         raise FGCAirError("paho-mqtt 未安装")
     client = mqtt.Client(client_id=client_id, protocol=mqtt.MQTTv31)
@@ -349,7 +455,9 @@ def _build_mqtt_client(client_id: str, uid: str, token: str, on_message: Callabl
     return client
 
 
-def _mqtt_connect(client: Any, host: str, port: int, gateway_did: str, client_id: str) -> threading.Event:
+def _mqtt_connect(
+    client: Any, host: str, port: int, gateway_did: str, client_id: str
+) -> threading.Event:
     connected = threading.Event()
     disconnected = threading.Event()
     error: dict[str, int] = {}
@@ -387,7 +495,9 @@ def _mqtt_disconnect(client: Any) -> None:
         client.loop_stop()
 
 
-def _gateway_device_for(devices: list[dict[str, Any]], bindings: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _gateway_device_for(
+    devices: list[dict[str, Any]], bindings: list[dict[str, Any]]
+) -> dict[str, Any] | None:
     gw_dids = {str(device.get("gw_did")) for device in devices if device.get("gw_did")}
     for device in bindings:
         if str(device.get("did")) in gw_dids:
@@ -410,7 +520,11 @@ def _mqtt_query_payload(device: dict[str, Any]) -> bytes | None:
     mesh_id = str(device.get("mesh_id") or device.get("mac") or "")
     if not mesh_id:
         return None
-    return bytes.fromhex("00 00 00 03 20 00 00 90 72 00 01 12") + mesh_id.encode("ascii") + bytes.fromhex("00 05 12 ff ff ff ff")
+    return (
+        bytes.fromhex("00 00 00 03 20 00 00 90 72 00 01 12")
+        + mesh_id.encode("ascii")
+        + bytes.fromhex("00 05 12 ff ff ff ff")
+    )
 
 
 def _parse_mqtt_state_payload(payload: bytes) -> dict[str, dict[str, Any]]:
@@ -505,16 +619,23 @@ def state_attrs_from_cache(cache: dict[str, Any], did: str) -> dict[str, Any]:
     return attrs if isinstance(attrs, dict) else {}
 
 
-def merge_state_cache(cache: dict[str, Any], device: dict[str, Any], attrs: dict[str, Any]) -> dict[str, Any]:
+def merge_state_cache(
+    cache: dict[str, Any],
+    device: dict[str, Any],
+    attrs: dict[str, Any],
+    *,
+    reported: bool = True,
+) -> dict[str, Any]:
     did = str(device.get("did") or "")
     entry = cache.get(did, {}) if isinstance(cache.get(did), dict) else {}
     old_attrs = entry.get("attrs", {}) if isinstance(entry.get("attrs"), dict) else {}
-    old_attrs.update(attrs)
     cache[did] = {
+        **entry,
         "did": did,
-        "mac": device.get("mac"),
-        "index": indoor_index(device),
-        "attrs": old_attrs,
-        "updated_at": int(time.time()),
+        "mac": device.get("mac") or entry.get("mac"),
+        "index": indoor_index(device) or entry.get("index"),
+        "attrs": {**old_attrs, **attrs},
     }
+    if reported:
+        cache[did]["updated_at"] = int(time.time())
     return cache

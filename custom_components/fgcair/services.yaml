@@ -1,11 +1,24 @@
 refresh_token:
   name: 刷新 token
   description: 立即用配置中的用户名和密码重新登录并刷新 FGCAir token。
+  fields:
+    config_entry_id:
+      name: FGCAir 配置项
+      description: 多个账号时可指定要使用的配置项。
+      selector:
+        config_entry:
+          integration: fgcair
 
 test_control:
   name: 测试控制
   description: 直接调用 FGCAir 控制接口，便于在开发者工具中排查设备是否可控。
   fields:
+    config_entry_id:
+      name: FGCAir 配置项
+      description: 多个账号时可指定要使用的配置项。
+      selector:
+        config_entry:
+          integration: fgcair
     did:
       name: 设备 DID
       required: true

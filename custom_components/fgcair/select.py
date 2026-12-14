@@ -4,22 +4,40 @@ from typing import Any
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfTemperature
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.start import async_at_started
 
 from .api import indoor_index
-from .const import CONF_DEVICES, CONF_SELECTED_DIDS, CONF_TEMP_SOURCE_ENTITY_ID, DOMAIN, SIGNAL_STATE_UPDATED
+from .const import CONF_DEVICES, CONF_SELECTED_DIDS, CONF_TEMP_SOURCE_ENTITY_ID, DOMAIN
+from .temperature import (
+    SIGNAL_SOURCES_CHANGED,
+    configured_source,
+    source_links,
+    temperature_from_state,
+    would_cycle,
+)
 
 SELF_OPTION = "自身室温"
-TEMPERATURE_DEVICE_CLASSES = {"temperature"}
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
     selected = set(entry.data.get(CONF_SELECTED_DIDS, []))
     devices = _configured_devices(entry)
-    async_add_entities([FGCAirTemperatureSourceSelect(hass, entry, device) for device in devices if device.get("did") in selected], True)
+    async_add_entities(
+        [
+            FGCAirTemperatureSourceSelect(hass, entry, device)
+            for device in devices
+            if device.get("did") in selected
+        ],
+        True,
+    )
 
 
 def _configured_devices(entry: ConfigEntry) -> list[dict[str, Any]]:
@@ -27,15 +45,21 @@ def _configured_devices(entry: ConfigEntry) -> list[dict[str, Any]]:
     if isinstance(devices, list) and devices:
         return [device for device in devices if isinstance(device, dict)]
     selected = set(entry.data.get(CONF_SELECTED_DIDS, []))
-    return [{"did": did, "product_name": "FGCAir 室内机", "mac": "", "dev_alias": ""} for did in selected]
+    return [
+        {"did": did, "product_name": "FGCAir 室内机", "mac": "", "dev_alias": ""}
+        for did in selected
+    ]
 
 
 class FGCAirTemperatureSourceSelect(SelectEntity):
     _attr_has_entity_name = True
+    _attr_should_poll = False
     _attr_icon = "mdi:thermometer"
     _attr_translation_key = "temperature_source"
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, device: dict[str, Any]) -> None:
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, device: dict[str, Any]
+    ) -> None:
         self.hass = hass
         self.entry = entry
         self.device = device
@@ -56,11 +80,19 @@ class FGCAirTemperatureSourceSelect(SelectEntity):
         return self.hass.data[DOMAIN][self.entry.entry_id]["state_cache"]
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(async_dispatcher_connect(self.hass, SIGNAL_STATE_UPDATED, self._handle_state_updated))
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, SIGNAL_SOURCES_CHANGED, self._handle_sources_changed
+            )
+        )
+        if not self.hass.is_running:
+            self.async_on_remove(
+                async_at_started(self.hass, self._handle_sources_changed)
+            )
 
-    def _handle_state_updated(self, did: str) -> None:
-        if did == self.did:
-            self.hass.loop.call_soon_threadsafe(self.async_write_ha_state)
+    @callback
+    def _handle_sources_changed(self, event: Any = None) -> None:
+        self.async_write_ha_state()
 
     @property
     def options(self) -> list[str]:
@@ -68,73 +100,71 @@ class FGCAirTemperatureSourceSelect(SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        entry = self._cache.get(self.did, {}) if isinstance(self._cache, dict) else {}
-        entity_id = entry.get(CONF_TEMP_SOURCE_ENTITY_ID) if isinstance(entry, dict) else None
-        if not entity_id:
-            return SELF_OPTION
-        options = self._temperature_entity_options()
-        return next((label for label, option_entity_id in options.items() if option_entity_id == entity_id), SELF_OPTION)
+        entity_id = self._valid_source()
+        return self._label(entity_id) if entity_id else SELF_OPTION
+
+    def _valid_source(self) -> str | None:
+        source = configured_source(self._cache, self.did)
+        owner = (
+            self.hass.data[DOMAIN][self.entry.entry_id]
+            .get("climate_ids", {})
+            .get(self.did)
+        )
+        if source and would_cycle(source_links(self.hass), owner, source):
+            return None
+        return source
+
+    def _label(self, entity_id: str) -> str:
+        state = self.hass.states.get(entity_id)
+        name = state.name if state and state.name else entity_id
+        return f"{name} ({entity_id})"
 
     async def async_select_option(self, option: str) -> None:
         data = self.hass.data[DOMAIN][self.entry.entry_id]
         cache = data["state_cache"]
-        device_cache = cache.get(self.did, {}) if isinstance(cache.get(self.did), dict) else {}
+        device_cache = (
+            cache.get(self.did, {}) if isinstance(cache.get(self.did), dict) else {}
+        )
         if option == SELF_OPTION:
             device_cache.pop(CONF_TEMP_SOURCE_ENTITY_ID, None)
         else:
-            device_cache[CONF_TEMP_SOURCE_ENTITY_ID] = self._temperature_entity_options()[option]
-            room_temp = _temperature_from_state(self.hass.states.get(device_cache[CONF_TEMP_SOURCE_ENTITY_ID]))
-            if room_temp is not None:
-                attrs = device_cache.get("attrs", {}) if isinstance(device_cache.get("attrs"), dict) else {}
-                attrs["Roomtemp_indoor_PK4"] = round((room_temp + 75) * 2)
-                device_cache["attrs"] = attrs
+            entity_id = self._temperature_entity_options().get(option)
+            owner = data.get("climate_ids", {}).get(self.did)
+            if not entity_id or would_cycle(source_links(self.hass), owner, entity_id):
+                raise ValueError("室温来源无效或构成循环引用")
+            device_cache[CONF_TEMP_SOURCE_ENTITY_ID] = entity_id
         cache[self.did] = device_cache
         data["state_cache"] = cache
         await data["store"].async_save(cache)
-        async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATED, self.did)
-        self.async_write_ha_state()
+        async_dispatcher_send(self.hass, SIGNAL_SOURCES_CHANGED)
 
     def _temperature_entity_options(self) -> dict[str, str]:
         options: dict[str, str] = {}
-        for state in self.hass.states.async_all():
-            if not _is_temperature_state(state):
+        owner = (
+            self.hass.data[DOMAIN][self.entry.entry_id]
+            .get("climate_ids", {})
+            .get(self.did)
+        )
+        links = source_links(self.hass)
+        for state in self.hass.states.async_all(("sensor", "climate")):
+            if (
+                temperature_from_state(state, self.hass.config.units.temperature_unit)
+                is None
+            ):
+                continue
+            if state.entity_id.startswith("climate.") and would_cycle(
+                links, owner, state.entity_id
+            ):
                 continue
             name = state.name or state.entity_id
             label = f"{name} ({state.entity_id})"
             options[label] = state.entity_id
+        # Keep the selection stable through a short outage. The climate entity
+        # falls back to its own room reading until the source returns.
+        source = self._valid_source()
+        if source:
+            options[self._label(source)] = source
         return dict(sorted(options.items(), key=lambda item: item[0]))
-
-
-def _is_temperature_state(state: Any) -> bool:
-    if state.entity_id.startswith("sensor."):
-        if state.attributes.get("device_class") in TEMPERATURE_DEVICE_CLASSES:
-            return _is_numeric_state(state.state)
-        if state.attributes.get("unit_of_measurement") in (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT):
-            return _is_numeric_state(state.state)
-    if state.entity_id.startswith("climate."):
-        return _is_numeric_state(state.attributes.get("current_temperature"))
-    return False
-
-
-def _is_numeric_state(value: Any) -> bool:
-    try:
-        float(value)
-    except (TypeError, ValueError):
-        return False
-    return True
-
-
-def _temperature_from_state(state: Any) -> float | None:
-    if state is None:
-        return None
-    raw_value = state.attributes.get("current_temperature") if state.entity_id.startswith("climate.") else state.state
-    try:
-        value = float(raw_value)
-    except (TypeError, ValueError):
-        return None
-    if state.attributes.get("unit_of_measurement") == UnitOfTemperature.FAHRENHEIT:
-        return round((value - 32) * 5 / 9, 1)
-    return value
 
 
 def _device_name(device: dict[str, Any], index: int | None) -> str:
